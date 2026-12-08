@@ -33,12 +33,24 @@
 > **🧭 빠른 가이드**
 > - [튜토리얼: GitHub Actions를 사용하여 다운로드하기](../docs/sources/tutorial/1_github_actions.md)
 > - [튜토리얼: 즐겨찾기 데이터를 내보내고 다운로드하기](../docs/sources/tutorial/10_export_favorites.md)
+> - [튜토리얼: 다운로드 후 PDF / ZIP / 긴 이미지로 변환하기](../docs/sources/tutorial/13_export_and_feature.md)
 > - [타워 브로드캐스트: 기장 여러분의 소스 코드 기여와 동참을 환영합니다](../../.github/CONTRIBUTING.md)
 > 
 > **안내: JM 서버의 부하를 줄이기 위해 한 번에 너무 많은 앨범을 다운로드하지 말아주세요 🙏🙏🙏**
 
 
+<div align="center">
+
+https://github.com/user-attachments/assets/63ba2016-ee93-4133-a3e1-31ea6783c400
+
+</div>
+
+<details>
+<summary>🗺️ <b>펼쳐 보기: JMComic 기능 아키텍처 한눈에 보기</b></summary>
+<br>
+
 ![introduction.jpg](https://raw.githubusercontent.com/hect0x7/hect0x7/master/images/jmcomic-intro-main.png)
+</details>
 
 
 ## 프로젝트 소개
@@ -237,10 +249,7 @@ jmv 350234 -y
   - 챕터/이미지의 다운로드 전, 다운로드 후의 콜백 기능 및 커스텀 함수 동작.
   - 여러 사용자 정의 클래스를 구성하도록 개방: `Downloader (스케줄 관리)` `Option (구성 관리)` `Client (요청 관리)` `Entity 생성` 및 등등.
   - 사용자 맞춤형 로거, 에러 감지기 시스템 
-  - **강력한 'Plugin 시스템', 타인의 플러그인 이용가능, 현재 지원되는 핵심 플러그인 목록**:
-    - `로그인 플러그인`, `새로 올라온 챕터만을 받는 플러그인`, `북마크 목록을 CSV 표로 추출하는 플러그인`
-    - `모든 이미지를 읽기용 PDF 파일 한 개로 결합하는 플러그인`, `모든 이미지를 좁고 긴 하나의 원본 PNG 사진으로 결합하는 플러그인`
-    - `압축(Archive) 지원 플러그인`, `웹 브라우저의 쿠키(Cookies)를 능동적으로 받는 플러그인`, `앨범 업데이트 구독 플러그인` 등
+  - **플러그인 확장을 지원하며, 현재 21개의 실용적인 플러그인을 내장하고 있습니다**. `다운로드 진행률 표시`, `이미지 PDF 병합`, `긴 이미지 이어 붙이기`, `ZIP/7z 압축`, `브라우저 쿠키 가져오기`, `앨범 업데이트 구독`, `즐겨찾기 내보내기`, `표지 다운로드` 등을 제공합니다.
 
 ## 사용 팁
 
@@ -282,6 +291,16 @@ jmv 350234 -y
     <img width="100%" alt="jmcomic을 사용하는 프로젝트" src="https://raw.githubusercontent.com/hect0x7/hect0x7/used-by/showcase/ko-light.svg" />
   </picture>
 </a>
+
+## 관련 프로젝트
+
+`jmcomic`을 기반으로 제가 만든 3개의 관련 프로젝트: **로컬 감상, AI 연동, Android APK 아카이브**
+
+| 프로젝트 | 소개 |
+| :---: | :--- |
+| <a href="https://github.com/hect0x7/jm-view-server"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-jm-view-server-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-jm-view-server.svg" /><img width="340" alt="jm-view-server" src="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-jm-view-server.svg" /></picture></a> | **📖 로컬 만화 뷰어**<br>다운로드한 만화를 브라우저로 감상합니다.<br>**세로 스크롤 / 단면 / 연속 양면** 보기와 **LAN을 통한 스마트폰 감상**을 지원합니다.<br>🚀 `pip install jm-view-server && jms` |
+| <a href="https://github.com/hect0x7/jmcomic-ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-jmcomic-ai-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-jmcomic-ai.svg" /><img width="340" alt="jmcomic-ai" src="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-jmcomic-ai.svg" /></picture></a> | **🤖 Skills & MCP 연동**<br>**Skills + CLI** 및 **MCP** 두 가지 경로로 Claude Code / Codex 등에 연결합니다.<br>번호나 설정을 외울 필요 없이 자연어로 검색, 댓글 확인, PDF 변환 다운로드까지 처리합니다.<br>🚀 `pip install jmcomic-ai` · [연동 가이드 보기](https://github.com/hect0x7/jmcomic-ai) |
+| <a href="https://github.com/hect0x7/JMComic-APK"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-JMComic-APK-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-JMComic-APK.svg" /><img width="340" alt="JMComic-APK" src="https://raw.githubusercontent.com/hect0x7/hect0x7/output/profile/pin-JMComic-APK.svg" /></picture></a> | **📱 공식 모바일 APK 자동 트래커**<br>`jmcomic` 기반으로 GitHub Actions가 공식 Android 클라이언트를 주기적으로 확인하고,<br>최신 공식 APK를 Releases에 자동 보관합니다 (iOS 설치 안내 포함).<br>🚀 [Releases에서 최신 APK 다운로드](https://github.com/hect0x7/JMComic-APK/releases/latest) |
 
 ## Star History
 

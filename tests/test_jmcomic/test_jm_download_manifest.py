@@ -40,44 +40,46 @@ def new_album_photo_images(image_count=1):
     return album, photo, list(photo)
 
 
-class ContractOption:
+class ContractOption(JmOption):
 
     def __init__(self, base_dir):
+        default = JmOption.default_dict()
+        default['dir_rule']['base_dir'] = base_dir
+        default['download']['cache'] = True
+        default['download']['image']['decode'] = False
+        default['download']['threading']['image'] = 1
+        default['download']['threading']['photo'] = 1
+        super().__init__(
+            dir_rule=default['dir_rule'],
+            download=default['download'],
+            client=default['client'],
+            plugins=default['plugins'],
+            call_after_init_plugin=False,
+        )
         self.base_dir = base_dir
         self.plugin_event_list = []
         self.context_event_list = []
         self.after_image_callback = None
-        self.dir_rule = SimpleNamespace(
-            base_dir=base_dir,
-            decide_album_root_dir=lambda _album: os.path.join(base_dir, 'album'),
-        )
-        self.download = SimpleNamespace(
-            threading=SimpleNamespace(image=1, photo=1),
-        )
+        for group in ('before_album', 'after_album', 'before_photo', 'after_photo', 'before_image', 'after_image'):
+            self.plugins[group] = [True]
+        self.dir_rule.decide_album_root_dir = lambda _album: os.path.join(base_dir, 'album')
 
-    def decide_image_save_dir(self, _photo):
+    def decide_image_save_dir(self, _photo, ensure_exists=True):
         return os.path.join(self.base_dir, 'album', 'photo')
 
-    def decide_image_filepath(self, image):
-        return os.path.join(self.decide_image_save_dir(image.from_photo), image.filename)
-
-    def decide_download_cache(self, _image):
-        return True
-
-    def decide_download_image_decode(self, _image):
-        return False
-
-    def decide_photo_batch_count(self, _album):
-        return 1
-
-    def decide_image_batch_count(self, _photo):
-        return 1
+    def decide_image_filepath(self, image, consider_custom_suffix=True):
+        save_dir = self.decide_image_save_dir(image.from_photo)
+        os.makedirs(save_dir, exist_ok=True)
+        return os.path.join(save_dir, image.filename)
 
     def call_all_plugin(self, group, **kwargs):
         self.plugin_event_list.append((group, kwargs))
-        self.context_event_list.append((group, get_jm_task_context()))
+        self.context_event_list.append((group, JTC.get_context()))
         if group == 'after_image' and self.after_image_callback is not None:
             self.after_image_callback(kwargs['image'])
+
+    async def call_all_plugin_async(self, group, **kwargs):
+        self.call_all_plugin(group, **kwargs)
 
 
 class ContractSyncClient:
@@ -122,7 +124,7 @@ class ContractSyncDownloader(JmDownloader):
             return list(self._contract_image_list)
         return detail
 
-    def execute_on_condition(self, iter_objs, apply, count_batch):
+    def execute_on_condition(self, iter_objs, apply, count_batch, level=None, **kwargs):
         for detail in self.do_filter(iter_objs):
             apply(detail)
 
@@ -143,6 +145,10 @@ class ContractAsyncClient:
     async def check_photo(self, _photo):
         return None
 
+    async def get_jm_image(self, _url):
+        self.image_download_count += 1
+        return SimpleNamespace(content=b'image')
+
 
 class ContractAsyncDownloader(JmAsyncDownloader):
 
@@ -162,6 +168,134 @@ class ContractAsyncDownloader(JmAsyncDownloader):
 
 
 class Test_Download_Manifest(unittest.TestCase):
+
+    def test_after_image_error_still_registers_saved_image_sync(self):
+        with TemporaryDirectory() as temp_dir:
+            album, photo, images = new_album_photo_images()
+            option = ContractOption(temp_dir)
+            downloader = ContractSyncDownloader(option, album, photo, images)
+            error = ValueError('image plugin failed')
+
+            def fail(_image):
+                raise error
+
+            option.after_image_callback = fail
+            with self.assertRaises(ValueError) as caught:
+                downloader.download_album(album.id)
+
+            self.assertIs(caught.exception, error)
+            self.assertTrue(os.path.isfile(images[0].save_path))
+            self.assertEqual(
+                downloader.download_success_dict[album][photo],
+                [(images[0].save_path, images[0])],
+            )
+            self.assertEqual(downloader.download_failed_image, [(images[0], error)])
+            self.assertEqual(
+                downloader.manifest_dict[album].image_filepath_list,
+                [images[0].save_path],
+            )
+
+    def test_after_image_error_still_registers_saved_image_async(self):
+        async def run_test(temp_dir):
+            album, photo, images = new_album_photo_images()
+            option = ContractOption(temp_dir)
+            downloader = ContractAsyncDownloader(option, album, photo, images)
+            error = ValueError('image plugin failed')
+
+            def fail(_image):
+                raise error
+
+            option.after_image_callback = fail
+            runtime = JmAsyncRuntime()
+            try:
+                with jm_task_context(runtime=runtime):
+                    await downloader.download_album(album.id)
+            finally:
+                runtime.close()
+
+            self.assertTrue(os.path.isfile(images[0].save_path))
+            self.assertEqual(
+                downloader.download_success_dict[album][photo],
+                [(images[0].save_path, images[0])],
+            )
+            self.assertEqual(downloader.download_failed_image, [(images[0], error)])
+            self.assertEqual(
+                downloader.manifest_dict[album].image_filepath_list,
+                [images[0].save_path],
+            )
+
+        with TemporaryDirectory() as temp_dir:
+            asyncio.run(run_test(temp_dir))
+
+    def test_after_image_cancellation_keeps_saved_image(self):
+        with TemporaryDirectory() as temp_dir:
+            album, photo, images = new_album_photo_images()
+            option = ContractOption(temp_dir)
+            downloader = ContractSyncDownloader(option, album, photo, images)
+            control = DownloadControl()
+
+            def cancel(_image):
+                control.cancel('image plugin cancelled')
+
+            option.after_image_callback = cancel
+            with jm_task_context(control=control):
+                with self.assertRaises(DownloadCancelledException) as caught:
+                    downloader.download_album(album.id)
+
+            self.assertEqual(caught.exception.reason, 'image plugin cancelled')
+            self.assertEqual(downloader.download_failed_image, [])
+            self.assertEqual(
+                downloader.manifest_dict[album].image_filepath_list,
+                [images[0].save_path],
+            )
+
+
+    def test_current_sync_image_is_recorded_before_cancellation(self):
+        with TemporaryDirectory() as temp_dir:
+            album, photo, image_list = new_album_photo_images()
+            option = ContractOption(temp_dir)
+            downloader = ContractSyncDownloader(option, album, photo, image_list)
+            control = DownloadControl()
+            option.after_image_callback = lambda image: control.cancel('stop after image')
+
+            with jm_task_context(control=control):
+                with self.assertRaises(DownloadCancelledException):
+                    downloader.download_album(album.id)
+
+            image = image_list[0]
+            self.assertTrue(os.path.isfile(image.save_path))
+            self.assertEqual(
+                downloader.download_success_dict[album][photo],
+                [(image.save_path, image)],
+            )
+            self.assertEqual(downloader.download_failed_image, [])
+
+    def test_current_async_image_is_recorded_before_cancellation(self):
+        async def run_test(temp_dir):
+            album, photo, image_list = new_album_photo_images()
+            option = ContractOption(temp_dir)
+            downloader = ContractAsyncDownloader(option, album, photo, image_list)
+            control = DownloadControl()
+            option.after_image_callback = lambda image: control.cancel('stop after image')
+            os.makedirs(option.decide_image_save_dir(photo), exist_ok=True)
+
+            runtime = JmAsyncRuntime()
+            try:
+                with jm_task_context(control=control, runtime=runtime):
+                    with self.assertRaises(DownloadCancelledException):
+                        await downloader.download_album(album.id)
+            finally:
+                runtime.close()
+
+            image = image_list[0]
+            self.assertEqual(
+                downloader.download_success_dict[album][photo],
+                [(image.save_path, image)],
+            )
+            self.assertEqual(downloader.download_failed_image, [])
+
+        with TemporaryDirectory() as temp_dir:
+            asyncio.run(run_test(temp_dir))
 
     def test_downloadable_defaults(self):
         album, photo, image_list = new_album_photo_images()
@@ -345,7 +479,7 @@ class Test_Download_Manifest(unittest.TestCase):
             def fake_zip_album(*args, **kwargs):
                 order.append(('zip_album', expected_path))
 
-            def fake_after_zip(_paths):
+            def fake_after_zip(_paths, _photo_dict):
                 order.append(('after_zip', None))
                 self.assertEqual(
                     downloader.manifest_dict[album].export_filepath_dict,
@@ -383,12 +517,12 @@ class Test_Download_Manifest(unittest.TestCase):
                 order.append(('record', detail, filepath))
                 return original_record(detail, filepath)
 
-            def fake_zip_photo(current_photo, image_list, zip_path, path_to_delete, encrypt):
-                self.assertIs(current_photo, photo)
-                self.assertEqual(zip_path, expected_path)
-                order.append(('zip_photo', current_photo, zip_path))
+            def fake_zip_photo(image_list, path_to_delete, f):
+                self.assertIs(image_list, downloader.download_success_dict[album][photo])
+                self.assertEqual(f.filename, expected_path)
+                order.append(('zip_photo', photo, f.filename))
 
-            def fake_after_zip(_paths):
+            def fake_after_zip(_paths, _photo_dict):
                 order.append(('after_zip', None, None))
                 self.assertEqual(
                     downloader.manifest_dict[album].export_filepath_dict,
@@ -427,7 +561,7 @@ class Test_Download_Manifest(unittest.TestCase):
                 order.append(('record', filepath))
                 return original_record(detail, filepath)
 
-            def fake_write(pdf_filepath, current_album, current_photo, encrypt):
+            def fake_write(pdf_filepath, current_album, current_photo, password):
                 self.assertEqual(pdf_filepath, expected_path)
                 self.assertIs(current_album, album)
                 self.assertIsNone(current_photo)
@@ -470,7 +604,7 @@ class Test_Download_Manifest(unittest.TestCase):
                 order.append(('record', detail, filepath))
                 return original_record(detail, filepath)
 
-            def fake_write(pdf_filepath, current_album, current_photo, encrypt):
+            def fake_write(pdf_filepath, current_album, current_photo, password):
                 self.assertEqual(pdf_filepath, expected_path)
                 self.assertIsNone(current_album)
                 self.assertIs(current_photo, photo)
@@ -540,6 +674,81 @@ class Test_Download_Manifest(unittest.TestCase):
 
             self.assertEqual(downloader.manifest_dict[album].export_filepath_dict, {})
             delete_mock.assert_not_called()
+
+    def _invoke_pdf_with_encrypt(self, temp_dir, encrypt, extra_modules, fake_import=None):
+        """以 delete_original_file=True 调用 img2pdf，校验失败时不生成 pdf、不删除原图、不登记导出路径"""
+        album, _, _, downloader = self.new_manifest_downloader(temp_dir)
+        plugin = Img2pdfPlugin(downloader.option)
+        img_path = os.path.join(temp_dir, '00001.jpg')
+        with open(img_path, 'wb') as f:
+            f.write(b'fake')
+        pdf_path = plugin.decide_filepath(album, None, 'Aid', 'pdf', temp_dir, None)
+
+        def fail_convert(*_args, **_kwargs):
+            self.fail('加密校验失败时不应生成 pdf')
+
+        modules = {'img2pdf': SimpleNamespace(convert=fail_convert), **extra_modules}
+        from contextlib import nullcontext
+        import_patch = patch('builtins.__import__', side_effect=fake_import) if fake_import else nullcontext()
+        with patch.dict(sys.modules, modules), import_patch, \
+                patch.object(plugin, 'collect_export_images', return_value=([img_path], [temp_dir], [temp_dir])), \
+                patch.object(plugin, 'execute_deletion') as delete_mock:
+            with self.assertRaises((JmcomicException, PluginValidationException)) as ctx:
+                plugin.invoke(
+                    album=album,
+                    downloader=downloader,
+                    pdf_dir=temp_dir,
+                    filename_rule='Aid',
+                    delete_original_file=True,
+                    encrypt=encrypt,
+                )
+
+        self.assertFalse(os.path.exists(pdf_path))
+        self.assertTrue(os.path.exists(img_path))
+        delete_mock.assert_not_called()
+        self.assertEqual(downloader.manifest_dict[album].export_filepath_dict, {})
+        return ctx.exception
+
+    def test_pdf_encrypt_missing_password_creates_no_pdf(self):
+        with TemporaryDirectory() as temp_dir:
+            e = self._invoke_pdf_with_encrypt(temp_dir, {'type': 'aes'}, {'pikepdf': object()})
+            self.assertIn('password', str(e))
+
+    def test_pdf_encrypt_missing_pikepdf_creates_no_pdf(self):
+        original_import = __import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == 'pikepdf':
+                raise ImportError('pikepdf missing')
+            return original_import(name, *args, **kwargs)
+
+        with TemporaryDirectory() as temp_dir:
+            e = self._invoke_pdf_with_encrypt(temp_dir, {'password': '123'}, {}, fake_import)
+            self.assertIsInstance(e, PluginValidationException)
+            self.assertIn('pikepdf', str(e))
+
+    def test_zip_encrypt_missing_library_raises_validation(self):
+        """zip 配置加密但缺 pyzipper / py7zr 时，抛出明确的依赖缺失异常且不创建压缩包"""
+        original_import = __import__
+        cases = [('pyzipper', {'password': '123'}), ('py7zr', {'password': '123', 'impl': '7z'})]
+        for lib, encrypt in cases:
+            with self.subTest(lib=lib), TemporaryDirectory() as temp_dir:
+                _, _, _, downloader = self.new_manifest_downloader(temp_dir)
+                plugin = ZipPlugin(downloader.option)
+                zip_path = os.path.join(temp_dir, 'a.zip')
+
+                def fake_import(name, *args, **kwargs):
+                    if name == lib:
+                        raise ImportError(f'{lib} missing')
+                    return original_import(name, *args, **kwargs)
+
+                with patch('builtins.__import__', side_effect=fake_import):
+                    with self.assertRaises(PluginValidationException) as ctx:
+                        password, is_random = plugin.decide_password(encrypt, zip_path)
+                        plugin.open_zip_file(zip_path, encrypt, password, is_random)
+
+                self.assertIn(lib, str(ctx.exception))
+                self.assertFalse(os.path.exists(zip_path))
 
     def test_long_img_registers_once_before_optional_deletion(self):
         with TemporaryDirectory() as temp_dir:
@@ -712,11 +921,16 @@ class Test_Download_Manifest(unittest.TestCase):
                     'total_views': '0',
                     'likes': '0',
                     'series': [],
+                    'series_id': '0',
                     'comment_total': '0',
                     'tags': ['tag'],
                     'works': [],
                     'actors': [],
                     'related_list': [],
+                    'total_photos': '0',
+                    'addtime': '0',
+                    'is_favorite': False,
+                    'liked': False,
                 }
 
             async def req_api(_url, **_kwargs):
@@ -794,7 +1008,7 @@ class Test_Download_Manifest(unittest.TestCase):
                 [2, 2],
                 [context['photo_started_at'] for context in context_by_group['before_image']],
             )
-            self.assertEqual({}, get_jm_task_context())
+            self.assertEqual({}, JTC.get_context())
 
     def test_sync_download_album_duration_includes_detail_and_manifest(self):
         clock = {'now': 10.0}
@@ -803,20 +1017,20 @@ class Test_Download_Manifest(unittest.TestCase):
         downloader = object.__new__(JmDownloader)
 
         def get_album_detail(_album_id):
-            contexts.append(get_jm_task_context())
+            contexts.append(JTC.get_context())
             clock['now'] = 20.0
             return album
 
         def begin_manifest(_album):
-            contexts.append(get_jm_task_context())
+            contexts.append(JTC.get_context())
             clock['now'] = 30.0
 
         def download_by_album_detail(_album):
-            contexts.append(get_jm_task_context())
+            contexts.append(JTC.get_context())
             clock['now'] = 40.0
 
         def finish_manifest(_album):
-            contexts.append(get_jm_task_context())
+            contexts.append(JTC.get_context())
             clock['now'] = 50.0
 
         downloader.client = SimpleNamespace(get_album_detail=get_album_detail)
@@ -830,7 +1044,7 @@ class Test_Download_Manifest(unittest.TestCase):
         self.assertIs(result, album)
         self.assertEqual(40.0, album.duration)
         self.assertEqual([10.0] * 4, [context.get('album_started_at') for context in contexts])
-        self.assertEqual({}, get_jm_task_context())
+        self.assertEqual({}, JTC.get_context())
 
     def test_sync_download_photo_duration_includes_detail_and_manifest(self):
         clock = {'now': 10.0}
@@ -839,20 +1053,20 @@ class Test_Download_Manifest(unittest.TestCase):
         downloader = object.__new__(JmDownloader)
 
         def get_photo_detail(_photo_id):
-            contexts.append(get_jm_task_context())
+            contexts.append(JTC.get_context())
             clock['now'] = 20.0
             return photo
 
         def begin_manifest(_photo):
-            contexts.append(get_jm_task_context())
+            contexts.append(JTC.get_context())
             clock['now'] = 30.0
 
         def download_by_photo_detail(_photo):
-            contexts.append(get_jm_task_context())
+            contexts.append(JTC.get_context())
             clock['now'] = 40.0
 
         def finish_manifest(_photo):
-            contexts.append(get_jm_task_context())
+            contexts.append(JTC.get_context())
             clock['now'] = 50.0
 
         downloader.client = SimpleNamespace(get_photo_detail=get_photo_detail)
@@ -866,7 +1080,7 @@ class Test_Download_Manifest(unittest.TestCase):
         self.assertIs(result, photo)
         self.assertEqual(40.0, photo.duration)
         self.assertEqual([10.0] * 4, [context.get('photo_started_at') for context in contexts])
-        self.assertEqual({}, get_jm_task_context())
+        self.assertEqual({}, JTC.get_context())
 
     def test_async_download_album_duration_includes_detail_and_manifest(self):
         async def run_test():
@@ -876,20 +1090,20 @@ class Test_Download_Manifest(unittest.TestCase):
             downloader = object.__new__(JmAsyncDownloader)
 
             async def get_album_detail(_album_id):
-                contexts.append(get_jm_task_context())
+                contexts.append(JTC.get_context())
                 clock['now'] = 20.0
                 return album
 
             def begin_manifest(_album):
-                contexts.append(get_jm_task_context())
+                contexts.append(JTC.get_context())
                 clock['now'] = 30.0
 
             async def download_by_album_detail(_album):
-                contexts.append(get_jm_task_context())
+                contexts.append(JTC.get_context())
                 clock['now'] = 40.0
 
             def finish_manifest(_album):
-                contexts.append(get_jm_task_context())
+                contexts.append(JTC.get_context())
                 clock['now'] = 50.0
 
             downloader.client = SimpleNamespace(get_album_detail=get_album_detail)
@@ -903,7 +1117,7 @@ class Test_Download_Manifest(unittest.TestCase):
             self.assertIs(result, album)
             self.assertEqual(40.0, album.duration)
             self.assertEqual([10.0] * 4, [context.get('album_started_at') for context in contexts])
-            self.assertEqual({}, get_jm_task_context())
+            self.assertEqual({}, JTC.get_context())
 
         asyncio.run(run_test())
 
@@ -915,20 +1129,20 @@ class Test_Download_Manifest(unittest.TestCase):
             downloader = object.__new__(JmAsyncDownloader)
 
             async def get_photo_detail(_photo_id):
-                contexts.append(get_jm_task_context())
+                contexts.append(JTC.get_context())
                 clock['now'] = 20.0
                 return photo
 
             def begin_manifest(_photo):
-                contexts.append(get_jm_task_context())
+                contexts.append(JTC.get_context())
                 clock['now'] = 30.0
 
             async def download_by_photo_detail(_photo):
-                contexts.append(get_jm_task_context())
+                contexts.append(JTC.get_context())
                 clock['now'] = 40.0
 
             def finish_manifest(_photo):
-                contexts.append(get_jm_task_context())
+                contexts.append(JTC.get_context())
                 clock['now'] = 50.0
 
             downloader.client = SimpleNamespace(get_photo_detail=get_photo_detail)
@@ -942,7 +1156,7 @@ class Test_Download_Manifest(unittest.TestCase):
             self.assertIs(result, photo)
             self.assertEqual(40.0, photo.duration)
             self.assertEqual([10.0] * 4, [context.get('photo_started_at') for context in contexts])
-            self.assertEqual({}, get_jm_task_context())
+            self.assertEqual({}, JTC.get_context())
 
         asyncio.run(run_test())
 
@@ -1032,21 +1246,23 @@ class Test_Download_Manifest(unittest.TestCase):
                 f.write(b'cached')
 
             downloader = ContractAsyncDownloader(option, album, photo, image_list)
+            runtime = JmAsyncRuntime()
             try:
-                await downloader.download_album(album.id)
-
-                self.assertEqual(album.save_path, option.dir_rule.decide_album_root_dir(album))
-                self.assertEqual(photo.save_path, option.decide_image_save_dir(photo))
-                self.assertEqual(image.save_path, filepath)
-                self.assertIsInstance(album.duration, float)
-                self.assertIsInstance(photo.duration, float)
-                self.assertIsInstance(image.duration, float)
-                after_image_events = [event for event, _ in option.plugin_event_list if event == 'after_image']
-                self.assertEqual(after_image_events, ['after_image'])
-                self.assertEqual(downloader.download_success_dict[album][photo], [(filepath, image)])
-                self.assertEqual(downloader.manifest_dict[album].image_filepath_list, [filepath])
+                with jm_task_context(runtime=runtime):
+                    await downloader.download_album(album.id)
             finally:
-                downloader.shutdown()
+                runtime.close()
+
+            self.assertEqual(album.save_path, option.dir_rule.decide_album_root_dir(album))
+            self.assertEqual(photo.save_path, option.decide_image_save_dir(photo))
+            self.assertEqual(image.save_path, filepath)
+            self.assertIsInstance(album.duration, float)
+            self.assertIsInstance(photo.duration, float)
+            self.assertIsInstance(image.duration, float)
+            after_image_events = [event for event, _ in option.plugin_event_list if event == 'after_image']
+            self.assertEqual(after_image_events, ['after_image'])
+            self.assertEqual(downloader.download_success_dict[album][photo], [(filepath, image)])
+            self.assertEqual(downloader.manifest_dict[album].image_filepath_list, [filepath])
 
         with TemporaryDirectory() as temp_dir:
             asyncio.run(run_test(temp_dir))

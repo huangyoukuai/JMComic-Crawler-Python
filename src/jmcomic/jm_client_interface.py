@@ -1,3 +1,6 @@
+import json
+from typing import AsyncGenerator
+
 from .jm_toolkit import *
 
 """
@@ -96,6 +99,22 @@ class JmJsonResp(JmResp):
 
 
 class JmApiResp(JmJsonResp):
+    """
+    移动端 API 响应包装类。
+
+    原始响应示例（resp.text）：
+        {"code": 200, "data": "abc123XYZ..."}
+
+    内部数据流动机制：
+    1. encoded_data: 从原始响应 JSON 中提取 resp.json()['data']（服务端经 AES 加密后的 Base64 密文字符串）。
+       示例: "abc123XYZ..."
+    2. decoded_data: 将 encoded_data 经 Base64 解码 + AES-ECB 解密并去除 Padding 后，得到的明文字符串（通常为 JSON 字符串）。
+       示例: '{"msg": "Jcoin:40 EXP:40"}'
+    3. res_data: 通过 json.loads 将 decoded_data 解析为 Python 字典/列表（Any）。
+       示例: {'msg': 'Jcoin:40 EXP:40'}
+    4. model_data: 将 res_data 包装为便于属性访问的 AdvancedDict 字典对象。
+       示例: model_data.msg -> 'Jcoin:40 EXP:40'
+    """
 
     def __init__(self, resp, ts: str):
         super().__init__(resp)
@@ -124,6 +143,8 @@ class JmApiResp(JmJsonResp):
 
     def require_have_data(self):
         data = self.encoded_data
+        if data is None:
+            ExceptionTool.raises_resp(f'响应数据为空: {self.text}', self)
         if isinstance(data, list) and len(data) == 0 and self.json().get('errorMsg', None):
             ExceptionTool.raises_resp(f'data返回值异常: {self.text}', self)
 
@@ -131,8 +152,7 @@ class JmApiResp(JmJsonResp):
     def res_data(self) -> Any:
         self.require_success()
         self.require_have_data()
-        from json import loads
-        return loads(self.decoded_data)
+        return json.loads(self.decoded_data)
 
     @property
     def model_data(self) -> AdvancedDict:
@@ -149,6 +169,24 @@ class JmAlbumCommentResp(JmJsonResp):
         return super().is_success and self.json()['err'] is False
 
 
+class JmDailyCheckinResp(JmResp):
+    """
+    每日签到打卡响应类
+    """
+    CODE_SUCCESS = 0  # 签到成功
+    CODE_ALREADY_CHECKED_IN = 1  # 重复签到（今日已签）
+
+    def __init__(self, resp, code: int, msg: str, raw_data: dict = None):
+        super().__init__(resp)
+        self.code: int = code  # 0=签到成功, 1=重复签到
+        self.status: int = code  # 兼容字段，值等同于 code
+        self.msg: str = msg  # 透传服务端的提示信息或奖励内容
+        self.raw_data: dict = raw_data or {}
+
+    def __repr__(self):
+        return f'<JmDailyCheckinResp code={self.code} msg={self.msg!r}>'
+
+
 """
 
 Client Interface
@@ -158,7 +196,7 @@ Client Interface
 
 class JmDetailClient:
 
-    def get_album_detail(self, album_id) -> JmAlbumDetail:
+    def get_album_detail(self, album_id, allow_redirect=True) -> JmAlbumDetail:
         raise NotImplementedError
 
     def get_photo_detail(self,
@@ -192,6 +230,20 @@ class JmDetailClient:
 
 
 class JmUserClient:
+    DAILY_ALREADY_CHECKED_IN_KEYWORDS = (
+        '今天已經簽到過了',
+        '今天已经签到过了',
+        '已完成打卡',
+        '今天已经签到',
+        '今日已完成',
+        '已簽到',
+        '簽到過',
+        '已完成',
+        '已签到',
+        '签到过',
+        '已经签到',
+        '已打卡',
+    )
 
     def login(self,
               username: str,
@@ -290,7 +342,7 @@ class JmUserClient:
 
     def favorite_folder(self,
                         page=1,
-                        order_by=JmMagicConstants.ORDER_BY_LATEST,
+                        order_by=JmMagicConstants.ORDER_FF_FAVORITE_TIME,
                         folder_id='0',
                         username='',
                         ) -> JmFavoritePage:
@@ -298,7 +350,7 @@ class JmUserClient:
         获取收藏了的漫画，文件夹默认是全部
         :param folder_id: 文件夹id
         :param page: 分页
-        :param order_by: 排序
+        :param order_by: 排序（JmMagicConstants.ORDER_FF_FAVORITE_TIME / ORDER_FF_UPDATE_TIME）
         :param username: 用户名
         """
         raise NotImplementedError
@@ -306,9 +358,91 @@ class JmUserClient:
     def add_favorite_album(self,
                            album_id,
                            folder_id='0',
+                           rollback_when_mismatch: bool = True,
                            ):
         """
         把漫画加入收藏夹
+        """
+        raise NotImplementedError
+
+    def delete_favorite_album(self,
+                              album_id,
+                              folder_id='0',
+                              rollback_when_mismatch: bool = True,
+                              ):
+        """
+        从收藏夹移除漫画
+        """
+        raise NotImplementedError
+
+    def get_daily(self,
+                  user_id: str | None = None,
+                  daily_id: str | None = None,
+                  ) -> Union[JmApiResp, JmJsonResp]:
+        """
+        获取每日签到信息与日历打卡记录。
+        两端均返回包含活动信息、打卡记录、背景图与打卡状态的完整响应对象：
+        - HTML 客户端 (JmJsonResp)：明文 JSON，可通过 resp.json() 获取字典，或 resp.model() 属性访问。
+        - API 客户端 (JmApiResp)：加密响应，可通过 resp.res_data 获取解密字典，或 resp.model_data 属性访问。
+
+        两端返回数据结构示例：
+
+        1. HTML 客户端 (JmJsonResp.json() / JmJsonResp.model()):
+        {
+          "dateArray": [11],                           # 当月已签到的日期数组
+          "dateMiss": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], # 当月漏签的日期数组
+          "dateEvent": [                               # 特殊活动/双倍奖励日期
+            "2026-09-05 00:00:00",
+            "2026-09-06 00:00:00"
+          ],
+          "oldStep": 1,                                # 连续签到天数
+          "error": "finished",                         # 今日打卡状态（若今日已签到则为 "finished"）
+          "pc_img": "/media/logo/pc/9PC.jpg",          # 签到弹窗 PC 背景图
+          "mb_img": "/media/logo/phone/9PH.jpg"        # 签到弹窗移动端背景图
+        }
+
+        2. API 客户端 (JmApiResp.res_data / JmApiResp.model_data):
+        {
+          "daily_id": 72,                              # 当前签到活动ID
+          "event_name": "9月-签到活动",                # 活动标题
+          "currentProgress": "14.3%",                  # 连续进度百分比
+          "three_days_coin": "150",                    # 满3天奖励金币
+          "three_days_exp": "150",                     # 满3天奖励经验
+          "seven_days_coin": "350",                    # 满7天奖励金币
+          "seven_days_exp": "350",                     # 满7天奖励经验
+          "background_pc": "/media/logo/pc/9PC.jpg",   # 背景图路径
+          "background_phone": "/media/logo/phone/9PH.jpg",
+          "record": [                                  # 按周划分的完整签到日历矩阵
+            [
+              {"date": "01", "signed": false, "bonus": false},
+              {"date": "02", "signed": false, "bonus": false}
+            ],
+            [
+              {"date": "11", "signed": true, "bonus": false},
+              {"date": "12", "signed": null, "bonus": true}
+            ]
+          ]
+        }
+
+        :param user_id: 用户ID，API 客户端默认读取当前登录用户的uid
+        """
+        raise NotImplementedError
+
+    def daily_checkin(self,
+                      daily_id: str | None = None,
+                      user_id: str | None = None,
+                      old_step: int = 1,
+                      ) -> JmDailyCheckinResp:
+        """
+        执行每日打卡签到。
+        返回 JmDailyCheckinResp 对象：
+        - code=0 (或 status=0): 签到成功，msg 包含奖励信息（如金币/经验）
+        - code=1 (或 status=1): 重复签到（今日已完成打卡）
+        - 其余非预期错误（未登录、网络失败、活动失效等）直接抛出异常
+
+        :param daily_id: 打卡任务ID，未提供时会自动获取
+        :param user_id: 用户ID，API 客户端默认读取当前登录用户的uid
+        :return: JmDailyCheckinResp
         """
         raise NotImplementedError
 
@@ -575,14 +709,10 @@ class JmcomicClient(
         raise NotImplementedError
 
     def get_html_domain(self):
-        return JmModuleConfig.get_html_domain(self.get_root_postman())
+        return JmModuleConfig.get_html_domain(self.postman)
 
     def get_html_domain_all(self):
-        return JmModuleConfig.get_html_domain_all(self.get_root_postman())
-
-    def get_html_domain_all_via_github(self):
-        """已废弃，请使用 get_html_domain_all。"""
-        return JmModuleConfig.get_html_domain_all_via_github(self.get_root_postman())
+        return JmModuleConfig.get_html_domain_all(self.postman)
 
     # noinspection PyMethodMayBeStatic
     def do_page_iter(self, params: dict, page: int, get_page_method):
@@ -609,7 +739,7 @@ class JmcomicClient(
 
     def favorite_folder_gen(self,
                             page=1,
-                            order_by=JmMagicConstants.ORDER_BY_LATEST,
+                            order_by=JmMagicConstants.ORDER_FF_FAVORITE_TIME,
                             folder_id='0',
                             username='',
                             ) -> Generator[JmFavoritePage, Dict, None]:
@@ -768,6 +898,16 @@ class JmcomicClient(
 
         yield from self.do_page_iter(params, page, self.categories_filter)
 
+    def is_api(self) -> bool:
+        """判断是否为 API 客户端，支持子类及相同 client_key 的实现。"""
+        from .jm_client_impl import JmApiClient
+        return isinstance(self, JmApiClient) or self.client_key == JmApiClient.client_key
+
+    def is_html(self) -> bool:
+        """判断是否为 HTML 客户端。"""
+        from .jm_client_impl import JmHtmlClient
+        return isinstance(self, JmHtmlClient) or self.client_key == JmHtmlClient.client_key
+
     def is_given_type(self, ctype: Type['JmcomicClient']) -> bool:
         """
         Client代理的此方法会被路由到内部client的方法
@@ -794,14 +934,14 @@ class AsyncJmcomicClient:
 
     - 所有方法签名和 sync 版完全对齐
     - 通过 REGISTRY_ASYNC_CLIENT 注册（配置项: client.async_impl）
-    - 由 JmOption.new_async_client() 工厂方法创建
+    - 由 JmOption.new_jm_async_client() 工厂方法创建
     """
 
     client_key = None
 
     # -- JmDetailClient --
 
-    async def get_album_detail(self, album_id) -> JmAlbumDetail:
+    async def get_album_detail(self, album_id, allow_redirect=True) -> JmAlbumDetail:
         raise NotImplementedError
 
     async def get_photo_detail(self,
@@ -889,9 +1029,8 @@ class AsyncJmcomicClient:
                            ):
         return await self.search(search_query, page, 4, order_by, time, category, sub_category)
 
-    async def do_page_iter(self, params: dict, page: int, get_page_method):
+    async def do_page_iter(self, params: dict, page: int, get_page_method) -> AsyncGenerator[Any, Optional[Dict]]:
         from math import inf
-        from typing import Optional, Dict
 
         def update(value: Optional[Dict], page: int, page_content):
             if value is None:
@@ -912,15 +1051,15 @@ class AsyncJmcomicClient:
             value = yield page_content
             page, total = update(value, page, page_content)
 
-    async def search_gen(self,
-                         search_query: str,
-                         main_tag=0,
-                         page: int = 1,
-                         order_by: str = JmMagicConstants.ORDER_BY_LATEST,
-                         time: str = JmMagicConstants.TIME_ALL,
-                         category: str = JmMagicConstants.CATEGORY_ALL,
-                         sub_category: Optional[str] = None,
-                         ):
+    def search_gen(self,
+                   search_query: str,
+                   main_tag=0,
+                   page: int = 1,
+                   order_by: str = JmMagicConstants.ORDER_BY_LATEST,
+                   time: str = JmMagicConstants.TIME_ALL,
+                   category: str = JmMagicConstants.CATEGORY_ALL,
+                   sub_category: Optional[str] = None,
+                   ) -> AsyncGenerator[JmSearchPage, Optional[Dict]]:
         """
         异步搜索结果的生成器。
         使用示例:
@@ -944,14 +1083,7 @@ class AsyncJmcomicClient:
             'sub_category': sub_category,
         }
 
-        aiter = self.do_page_iter(params, page, self.search)
-        value = None
-        while True:
-            try:
-                page_content = await aiter.asend(value)
-                value = yield page_content
-            except StopAsyncIteration:
-                break
+        return self.do_page_iter(params, page, self.search)
 
     # -- JmCategoryClient --
 
@@ -964,13 +1096,13 @@ class AsyncJmcomicClient:
                                 ) -> JmCategoryPage:
         raise NotImplementedError
 
-    async def categories_filter_gen(self,
-                                    page: int = 1,
-                                    time: str = JmMagicConstants.TIME_ALL,
-                                    category: str = JmMagicConstants.CATEGORY_ALL,
-                                    order_by: str = JmMagicConstants.ORDER_BY_LATEST,
-                                    sub_category: Optional[str] = None,
-                                    ):
+    def categories_filter_gen(self,
+                              page: int = 1,
+                              time: str = JmMagicConstants.TIME_ALL,
+                              category: str = JmMagicConstants.CATEGORY_ALL,
+                              order_by: str = JmMagicConstants.ORDER_BY_LATEST,
+                              sub_category: Optional[str] = None,
+                              ) -> AsyncGenerator[JmCategoryPage, Optional[Dict]]:
         """异步分类结果生成器，支持通过 asend 动态更新分页参数。"""
         params = {
             'time': time,
@@ -979,14 +1111,7 @@ class AsyncJmcomicClient:
             'sub_category': sub_category,
         }
 
-        aiter = self.do_page_iter(params, page, self.categories_filter)
-        value = None
-        while True:
-            try:
-                page_content = await aiter.asend(value)
-                value = yield page_content
-            except StopAsyncIteration:
-                break
+        return self.do_page_iter(params, page, self.categories_filter)
 
     async def month_ranking(self,
                             page: int = 1,
@@ -1011,23 +1136,25 @@ class AsyncJmcomicClient:
 
     # -- JmUserClient --
 
+    DAILY_ALREADY_CHECKED_IN_KEYWORDS = JmUserClient.DAILY_ALREADY_CHECKED_IN_KEYWORDS
+
     async def login(self, username: str, password: str):
         raise NotImplementedError
 
     async def favorite_folder(self,
                               page=1,
-                              order_by=JmMagicConstants.ORDER_BY_LATEST,
+                              order_by=JmMagicConstants.ORDER_FF_FAVORITE_TIME,
                               folder_id='0',
                               username='',
                               ) -> JmFavoritePage:
         raise NotImplementedError
 
-    async def favorite_folder_gen(self,
-                                  page=1,
-                                  order_by=JmMagicConstants.ORDER_BY_LATEST,
-                                  folder_id='0',
-                                  username='',
-                                  ):
+    def favorite_folder_gen(self,
+                            page=1,
+                            order_by=JmMagicConstants.ORDER_FF_FAVORITE_TIME,
+                            folder_id='0',
+                            username='',
+                            ) -> AsyncGenerator[JmFavoritePage, Optional[Dict]]:
         """
         见 search_gen
         """
@@ -1037,16 +1164,41 @@ class AsyncJmcomicClient:
             'username': username,
         }
 
-        aiter = self.do_page_iter(params, page, self.favorite_folder)
-        value = None
-        while True:
-            try:
-                page_content = await aiter.asend(value)
-                value = yield page_content
-            except StopAsyncIteration:
-                break
+        return self.do_page_iter(params, page, self.favorite_folder)
 
-    async def add_favorite_album(self, album_id, folder_id='0'):
+    async def add_favorite_album(self, album_id, folder_id='0', rollback_when_mismatch: bool = True):
+        raise NotImplementedError
+
+    async def delete_favorite_album(self, album_id, folder_id='0', rollback_when_mismatch: bool = True):
+        raise NotImplementedError
+
+    async def get_daily(self,
+                        user_id: str | None = None,
+                        daily_id: str | None = None,
+                        ) -> Union[JmApiResp, JmJsonResp]:
+        """
+        获取每日签到信息与日历打卡记录
+        :param user_id: 用户ID，API 客户端默认读取当前登录用户的uid；网页端忽略
+        :param daily_id: 签到活动ID，网页端可选传入以跳过首页解析；API 客户端忽略
+        """
+        raise NotImplementedError
+
+    async def daily_checkin(self,
+                            daily_id: str | None = None,
+                            user_id: str | None = None,
+                            old_step: int = 1,
+                            ) -> JmDailyCheckinResp:
+        """
+        执行每日打卡签到（异步）。
+        返回 JmDailyCheckinResp 对象：
+        - code=0 (或 status=0): 签到成功，msg 包含奖励信息（如金币/经验）
+        - code=1 (或 status=1): 重复签到（今日已完成打卡）
+        - 其余非预期错误（未登录、网络失败、活动失效等）直接抛出异常
+
+        :param daily_id: 打卡任务ID，未提供时会自动获取
+        :param user_id: 用户ID，API 客户端默认读取当前登录用户的uid；网页端忽略
+        :return: JmDailyCheckinResp
+        """
         raise NotImplementedError
 
     async def album_comment(self,
@@ -1067,10 +1219,9 @@ class AsyncJmcomicClient:
                                need_total=True,
                                ) -> JmAlbumCommentPage:
         """
-        获取本子评论分页。
+        异步获取本子评论分页。
 
-        异步客户端使用移动端 API，返回值与同步 JmApiClient 一致；
-        series 和 with_ad_wcm 仅用于保持同步、异步方法签名一致。
+        返回值与同步客户端一致；API 客户端忽略 series、with_ad_wcm 和 need_total。
         """
         raise NotImplementedError
 
@@ -1081,7 +1232,7 @@ class AsyncJmcomicClient:
         """
         异步获取全站评论分页。
 
-        with_ad_wcm 仅用于保持同步、异步方法签名一致。
+        API 客户端忽略 with_ad_wcm。
         """
         raise NotImplementedError
 
@@ -1091,7 +1242,7 @@ class AsyncJmcomicClient:
                                    series=1,
                                    with_ad_wcm=1,
                                    need_total=True,
-                                   ):
+                                   ) -> AsyncGenerator[JmAlbumCommentPage, None]:
         """异步逐页获取本子评论。"""
         first_page = True
         total = None
@@ -1115,6 +1266,14 @@ class AsyncJmcomicClient:
             if comment_page.page_count is not None:
                 if page >= comment_page.page_count:
                     break
+            elif comment_page.raw_html is not None:
+                # HTML 响应没有评论总数，通过分页按钮中是否存在下一页判断是否继续。
+                has_next_page = any(
+                    int(match.group(1)) == page + 1
+                    for match in JmcomicText.pattern_html_comment_next_page.finditer(comment_page.raw_html or '')
+                )
+                if not has_next_page:
+                    break
             elif not comment_page:
                 break
 
@@ -1123,9 +1282,9 @@ class AsyncJmcomicClient:
     async def forum_pagination_gen(self,
                                    page=1,
                                    with_ad_wcm=1,
-                                   ):
-        """异步逐页获取全站评论；异步客户端当前只有 API 实现。"""
-        # API 正常通过 total 计算 page_count；保存上一页 ID 仅用于异常响应缺少 total 时兜底。
+                                   ) -> AsyncGenerator[JmAlbumCommentPage, None]:
+        """异步逐页获取全站评论；HTML 客户端遇到服务端重复返回的末页时停止。"""
+        # API 正常通过 total 计算 page_count；HTML 客户端无 total，通过重复页识别末页。
         previous_comment_ids = None
         while True:
             comment_page = await self.forum_pagination(
@@ -1161,6 +1320,23 @@ class AsyncJmcomicClient:
     def get_cache_dict(self) -> Optional[Dict]:
         raise NotImplementedError
 
+    def is_api(self) -> bool:
+        """判断是否为异步 API 客户端，包含其子类。"""
+        from .jm_async_client import AsyncJmApiClient
+        return isinstance(self, AsyncJmApiClient) or self.client_key == AsyncJmApiClient.client_key
+
+    def is_html(self) -> bool:
+        """判断是否为异步 HTML 客户端，包含其子类。"""
+        from .jm_async_client import AsyncJmHtmlClient
+        return isinstance(self, AsyncJmHtmlClient) or self.client_key == AsyncJmHtmlClient.client_key
+
+    def is_given_type(self, ctype: Type['AsyncJmcomicClient']) -> bool:
+        if isinstance(self, ctype):
+            return True
+        if self.client_key == ctype.client_key:
+            return True
+        return False
+
     # -- 生命周期 --
 
     async def close(self):
@@ -1176,5 +1352,38 @@ class AsyncJmcomicClient:
     async def setup(self):
         pass
 
-    async def get_jm_image(self, download_url):
+    async def get_jm_image(self, img_url) -> JmImageResp:
         raise NotImplementedError
+
+    async def download_album_cover(self, album_id, save_path: str, size: str = '', decode_executor=None):
+        import asyncio
+        from .jm_runtime import JmAsyncRuntime, JmRuntime
+        from .jm_task_context import JTC, bind_jm_task_context
+
+        img_url = JmcomicText.get_album_cover_url(album_id, size=size)
+        resp = await self.get_jm_image(img_url)
+        resp.require_success()
+
+        if decode_executor is None:
+            runtime = JTC.get_runtime()
+            if isinstance(runtime, JmAsyncRuntime):
+                decode_executor = runtime.executor(JmRuntime.LEVEL_DECODE)
+
+        loop = asyncio.get_running_loop()
+        worker = bind_jm_task_context(resp.transfer_to)
+        future = loop.run_in_executor(
+            decode_executor,
+            worker,
+            save_path,
+            None,
+            False,
+            img_url,
+        )
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            try:
+                await future
+            except BaseException:
+                pass
+            raise

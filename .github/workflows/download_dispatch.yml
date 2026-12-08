@@ -33,7 +33,7 @@ on:
 
       DIR_RULE:
         type: string
-        description: 下载文件夹规则（dir_rule.rule）。默认使用配置文件的 'Bd_Aauthor_Atitle_Pindex'。
+        description: 下载文件夹规则（dir_rule.rule）。默认使用配置文件的 'Bd / Aauthor / Atitle / Pindex'。
         default: ''
         required: false
 
@@ -104,6 +104,10 @@ jobs:
       EMAIL_TITLE: ${{ secrets.EMAIL_TITLE }}
       EMAIL_CONTENT: ${{ secrets.EMAIL_CONTENT }}
 
+      # 上游同步配置
+      UPSTREAM_REPO: 'hect0x7/JMComic-Crawler-Python'
+      UPSTREAM_REF: 'master'
+
       # 固定值
       JM_DOWNLOAD_DIR: /home/runner/work/jmcomic/download/
 
@@ -135,11 +139,16 @@ jobs:
           pip install -e ./
 
       - name: Fork 同步上游下载脚本
-        if: ${{ github.repository != 'hect0x7/JMComic-Crawler-Python' }}
+        if: ${{ github.repository != env.UPSTREAM_REPO || github.ref_name != env.UPSTREAM_REF }}
+        continue-on-error: true
         run: |
           curl --fail --silent --show-error --location \
-            https://raw.githubusercontent.com/hect0x7/JMComic-Crawler-Python/master/usage/workflow_download.py \
-            --output usage/workflow_download.py
+            "https://raw.githubusercontent.com/${{ env.UPSTREAM_REPO }}/${{ env.UPSTREAM_REF }}/usage/workflow_download.py" \
+            --output usage/upstream_workflow_download.py || true
+
+          if [ -f "usage/upstream_workflow_download.py" ] && [ -s "usage/upstream_workflow_download.py" ]; then
+            mv usage/upstream_workflow_download.py usage/workflow_download.py
+          fi
 
       - name: 运行下载脚本
         run: |
@@ -147,15 +156,23 @@ jobs:
           python workflow_download.py
 
       - name: 压缩文件
+        id: compress
         run: |
+          if [ ! -d "$JM_DOWNLOAD_DIR" ] || [ -z "$(ls -A "$JM_DOWNLOAD_DIR")" ]; then
+            echo "has_files=false" >> $GITHUB_OUTPUT
+            echo "下载目录不存在或为空，跳过压缩"
+            exit 0
+          fi
           cd $JM_DOWNLOAD_DIR
           tar -zcvf "../$ZIP_NAME" ./
           mv "../$ZIP_NAME" .
+          echo "has_files=true" >> $GITHUB_OUTPUT
 
       - name: 上传结果
+        if: steps.compress.outputs.has_files == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.UPLOAD_NAME }}
           path: ${{ env.JM_DOWNLOAD_DIR }}/${{ env.ZIP_NAME }}
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 90

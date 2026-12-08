@@ -119,7 +119,7 @@ except JmcomicException as e:
 # 因为非当前线程抛出的异常（比如下载章节的线程和下载图片的线程），这些线程如果抛出异常，
 # 当前线程是感知不到的，try-catch下载方法download_album不能捕获到其他线程发生的异常。
 try:
-    album, downloader = download_album(123, check_exception=True)
+    result = download_album(123, check_exception=True)
 except PartialDownloadFailedException as e:
     downloader: JmDownloader = e.downloader
     print(f'下载出现部分失败, 下载失败的章节: {downloader.download_failed_photo}, 下载失败的图片: {downloader.download_failed_image}')
@@ -236,6 +236,65 @@ for page in client.forum_pagination_gen(page=1):
         print(f'本子 {comment.album_id} | {comment}')
 ```
 
+## 登录
+
+登录可以下载某些特定本子，以及访问收藏夹、签到、查看本子的收藏与点赞状态。
+
+你可以使用配置文件或者代码来登录。下面是最常用的两种方式；各入口何时登录、登录态写到哪里、旧写法如何迁移，请看 [登录指南](./17_login.md)。
+
+
+### 1、配置文件方式
+
+下载本子时推荐使用这种方式，简单直接。
+
+```yaml
+# op.yml
+auth:
+  username: '你的用户名'
+  password: '你的密码'
+```
+
+配置以后，使用 `option` 下载本子会自动带上登录状态：
+
+```python
+from jmcomic import create_option_by_file, download_album
+
+option = create_option_by_file('op.yml')
+
+# 因为配置了auth，download_album 内部会先自动登录，然后执行下载
+download_album([123, 456], option)
+
+# auth 配置实际是被这个方法调用的：option.login_with_option_auth()
+# 这个方法的效果是：option全局登录，让后续创建的 client 都自动带上登录态。
+# 你也可以单独调用该方法：
+# 1. option全局登录
+option.login_with_option_auth()
+
+# 2. 然后，创建的 client 都自带登录状态
+client = option.new_jm_client()
+```
+
+### 2、代码方式
+
+如果不使用配置文件，也可以直接在代码中调用 `client.login()` 登录（仅对当前 `client` 生效）：
+
+```python
+from jmcomic import JmOption
+
+option = JmOption.default()
+
+# 创建一个新的client，此时是无登录状态的
+client = option.new_jm_client()
+
+# 仅当前 client 登录
+client.login('你的用户名', '你的密码')
+
+# 后续使用这个 client 时，就是带上登录状态的了
+album = client.get_album_detail(123)
+print(f'本子 {album.title}，是否收藏: {album.is_favorite}，是否点赞: {album.liked}')
+```
+
+
 ## 获取收藏夹
 
 可参考discussions: https://github.com/hect0x7/JMComic-Crawler-Python/discussions/235
@@ -267,7 +326,7 @@ from jmcomic import *
 
 option = JmOption.default()
 client = option.new_jm_client()
-client.login('用户名', '密码')  # 也可以使用login插件/配置cookies
+client.login('用户名', '密码')  # 也可以在 option.yml 中配置 auth
 
 # 遍历全部收藏的所有页
 for page in client.favorite_folder_gen():  # 如果你只想获取特定收藏夹，需要添加folder_id参数
@@ -281,10 +340,52 @@ for page in client.favorite_folder_gen():  # 如果你只想获取特定收藏�
         print(f'收藏夹id: {folder_id}, 收藏夹名称: {folder_name}')
 
 # 获取特定收藏夹的单页，使用favorite_folder方法
+# order_by 支持:
+#   JmMagicConstants.ORDER_FF_FAVORITE_TIME: 按收藏时间倒序（默认）
+#   JmMagicConstants.ORDER_FF_UPDATE_TIME:   按漫画更新时间倒序
 page = client.favorite_folder(page=1,
-                              order_by=JmMagicConstants.ORDER_BY_LATEST,
+                              order_by=JmMagicConstants.ORDER_FF_FAVORITE_TIME,
                               folder_id='0'  # 收藏夹id
                               )
+```
+
+### 添加与取消收藏
+
+支持直接通过本子 ID 添加或取消收藏：
+
+```python
+# 把本子加入收藏
+client.add_favorite_album('438696')
+
+# 从收藏夹移除本子
+client.delete_favorite_album('438696')
+```
+
+## 每日签到与打卡日历
+
+```python
+from jmcomic import *
+
+client = JmOption.default().build_jm_client()
+
+# 先登录（打卡和获取签到日历都需要登录）
+client.login('你的用户名', '你的密码')  # 也支持在 option.yml 中配置 auth
+
+# 获取当月每日签到与打卡日历信息（包含已签到、漏签等个人签到记录）
+daily_resp = client.get_daily()
+# 不同客户端实现的返回值不一样，不好统一，因此具体json格式请查看 get_daily() 的方法注释。
+print(daily_resp)
+
+# 执行今日签到打卡
+try:
+    checkin_resp: JmDailyCheckinResp = client.daily_checkin()
+    # code: [0]-签到成功，[1]-今日重复签到，其余失败情况会直接抛出异常。
+    if checkin_resp.code == 0:
+        print(f'签到成功: {checkin_resp.msg}')
+    elif checkin_resp.code == 1:
+        print(f'今日重复签到: {checkin_resp.msg}')
+except JmcomicException as e:
+    print(f'签到失败: {e}')
 ```
 
 ## 分类 / 排行榜
@@ -440,11 +541,103 @@ cl = JmApiClient(
 ```
 
 
+## 取消下载
+
+> 如果你想中途取消下载，最简单粗暴的方式是直接杀死进程，比如 `ctrl+c`，关闭终端窗口 等
+> 
+> 但是在 GUI、Web服务这类场景里，就不适合这么关闭。 
+> 
+> 于是，jmcomic 提供了一种优雅停止的写法，可以使用 `DownloadControl` 这个类。
+> 
+> 这种写法更加可控：
+> 
+> - **不影响主程序**：只停当前下载，GUI 界面或 Web 服务依然正常运作。
+> - **多任务统一取消**：多个本子一起下载时，可以被统一取消。
+> - **可携带取消理由**：调用 `cancel()` 传入的原因可以直接捕获，方便做提示和日志。
+
+写法就两步：
+
+1. 创建 DownloadControl 对象，传入任务上下文
+2. 调用 DownloadControl 类的 cancel() 方法
+
+```python
+from threading import Thread
+from time import sleep
+from jmcomic import DownloadCancelledException, DownloadControl, download_album, jm_task_context
+
+# 创建取消控制器
+my_control = DownloadControl()
+
+def run_download():
+    try:
+        # 使用 with jm_task_context 创建任务上下文，并传入 control 参数
+        with jm_task_context(control=my_control):
+            # 支持传入单个本子或多个本子列表；多本子时中途取消会统一停止
+            download_album(['123456', '789012', '345678'])
+    except DownloadCancelledException as e:
+        print(f'下载已取消: {e.reason}')
+        # 可直接从异常对象读取已完成成果与未完成的 ID
+        print(f'已完成本子: {[res.album.id for res in e.completed_results]}')
+        print(f'未完成本子: {e.unfinished_ids}')
+
+# 使用单独的下载线程执行下载
+# 主线程负责取消
+t = Thread(target=run_download)
+t.start()
+
+# 模拟一段时间后，需要取消下载
+sleep(2)
+# 可以传入取消原因，下载线程可通过上面的 e.reason 获取
+my_control.cancel("不想要了，取消掉吧") 
+# 等待下载线程结束
+t.join()
+```
+
+### 进阶：连用取消控制、共享线程池与任务上下文
+
+若需同时**控制取消**、**限制并发（共享线程池）**与**绑定任务ID（日志追踪）**，使用 Python 原生复合 `with` 语法即可：
+
+```python
+from threading import Thread
+from time import sleep
+from jmcomic import (
+    download_album,
+    DownloadCancelledException,
+    DownloadControl,
+    JmSyncRuntime,
+    jm_task_context,
+)
+
+# 1. 创建取消控制器
+control = DownloadControl()
+
+def run_download():
+    try:
+        # 2. 复合使用三项功能：
+        #    - JmSyncRuntime: 管理并发线程池，退出 with 作用域自动关闭并回收所有线程
+        #    - jm_task_context: 绑定取消控制器 control 与业务追踪字段 task_id 到当前调用栈
+        with JmSyncRuntime(image_workers=10) as rt, jm_task_context(control=control, task_id='task_001'):
+            download_album(['123456', '789012'])
+    except DownloadCancelledException as e:
+        print(f'下载已取消: {e.reason}')
+        print(f'已完成本子: {[res.album.id for res in e.completed_results]}')
+        print(f'未完成本子: {e.unfinished_ids}')
+
+# 在子线程中执行下载任务
+t = Thread(target=run_download)
+t.start()
+
+# 模拟 2 秒后外部触发取消
+sleep(2)
+control.cancel("用户主动取消下载")
+t.join()
+```
+
 ## 下载返回值
 
 `download_album` 和 `download_photo` 下载完成后，单个 ID 返回 `DownloadResult`，多个 ID 返回 `BatchResult`。
 
-从 `result.detail` 可以取得下载的本子/章节的实体类：
+从 `DownloadResult` 的 `detail` 字段可以取得下载的本子/章节的实体类：
 
 ```python
 from jmcomic import download_album, download_photo
@@ -544,24 +737,26 @@ print('长图导出文件:', png_filepath_list)
 
 ### 批量下载的返回值
 
-传入多个 ID 时，返回值是 `BatchResult`。每一项成功下载对应一个 `DownloadResult`，失败任务则记录在 `failed` 中：
+传入多个 ID 时，返回值是 `BatchResult`，通过这个对象可以取得成功和失败的下载结果：
 
 <details markdown="1">
 <summary>完整示例：处理批量下载结果</summary>
 
 ```python
-from jmcomic import download_album
+from jmcomic import download_album, DownloadResult
 
 # 同时下载多个本子
 batch_result = download_album(['123', '456', '789'])
 
-# BatchResult 继承 set，成功结果没有输入顺序保证
+# BatchResult 按输入顺序保存成功结果，直接遍历只遍历成功结果；也支持 batch_result['123'] 按车号检索
 for result in batch_result:
+    result: DownloadResult
+    # result 的用法同上    
     album = result.detail
-    # 通过实体 ID 识别当前结果，不要用遍历位置对应输入列表
     print(f'JM{album.id} 下载到: {album.save_path}')
 
-# failed 的键是下载失败的 ID，值是记录失败原因的异常对象
+# failed 负责存放失败的下载结果，类型是dict
+# key是下载失败的 ID，value是记录失败原因的异常对象
 for album_id, error in batch_result.failed.items():
     print(f'JM{album_id} 下载失败: {error}')
 
@@ -572,7 +767,8 @@ print('是否全部成功:', batch_result.all_succeeded)
 
 </details>
 
-下载单个 ID 时，请求本子失败会直接抛出异常；如果只有部分章节或图片失败，会在任务结束后汇总抛出 `PartialDownloadFailedException`，此时不会返回 `DownloadResult`。批量下载则继续执行其他任务，并把失败项集中放进 `batch_result.failed`。
+---
+
 
 ### 速查表
 
